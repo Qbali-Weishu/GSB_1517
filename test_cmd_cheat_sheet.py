@@ -16,11 +16,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cmd_cheat_sheet import (
     HistoryParser,
     CommandAnalyzer,
-    DirectoryContextTracker,
+    DirectoryTracker,
     OutputGenerator,
-    ConfigManager,
+    Config,
     CommandEntry,
     filter_entries,
+    detect_shell_type_by_filename,
+    detect_output_format,
+    DEFAULT_IGNORE_COMMANDS,
 )
 
 
@@ -29,31 +32,45 @@ class TestHistoryParser(unittest.TestCase):
 
     def setUp(self):
         """设置测试环境"""
-        self.parser = HistoryParser(ignore_patterns=[])
+        self.parser = HistoryParser()
 
-    def test_parse_bash_history_with_timestamps(self):
+    def test_parse_bash_with_timestamps(self):
         """测试解析带时间戳的Bash历史记录"""
         content = """# 1713500000
 npm install
 # 1713500010
 git status
 """
-        entries = self.parser.parse_bash_history(content)
+        entries = self.parser.parse(content, 'bash')
         self.assertEqual(len(entries), 2)
         self.assertEqual(entries[0].command, 'npm')
         self.assertEqual(entries[1].command, 'git')
 
-    def test_parse_bash_history_without_timestamps(self):
+    def test_parse_bash_without_timestamps(self):
         """测试解析不带时间戳的Bash历史记录"""
         content = """npm install
 git status
 pip install django
 """
-        entries = self.parser.parse_bash_history(content)
+        entries = self.parser.parse(content, 'bash')
         self.assertEqual(len(entries), 3)
         self.assertEqual(entries[0].command, 'npm')
         self.assertEqual(entries[1].command, 'git')
         self.assertEqual(entries[2].command, 'pip')
+
+    def test_parse_multiline_command_by_timestamp(self):
+        """测试按时间戳边界解析跨行命令"""
+        content = """# 1713500000
+npm install \
+react \
+vue
+# 1713500010
+git status
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0].command, 'npm')
+        self.assertEqual(entries[1].command, 'git')
 
     def test_parse_zsh_history_format(self):
         """测试解析Zsh历史记录格式"""
@@ -61,21 +78,42 @@ pip install django
 : 1713500010:0;git status
 : 1713500020:0;pip install django
 """
-        entries = self.parser.parse_zsh_history(content)
+        entries = self.parser.parse(content, 'zsh')
         self.assertEqual(len(entries), 3)
         self.assertEqual(entries[0].command, 'npm')
         self.assertEqual(entries[1].command, 'git')
 
-    def test_ignore_patterns(self):
-        """测试忽略命令模式"""
-        parser = HistoryParser(ignore_patterns=[])
+    def test_parse_zsh_multiline(self):
+        """测试解析Zsh跨行命令（按时间戳边界）"""
+        content = """: 1713500000:0;npm install react vue
+: 1713500010:0;git status
+"""
+        entries = self.parser.parse(content, 'zsh')
+        self.assertEqual(len(entries), 2)
+
+    def test_parse_fish_history_format(self):
+        """测试解析Fish历史记录格式"""
+        content = """- cmd: npm install
+  when: 1713500000
+  paths:
+- cmd: git status
+  when: 1713500010
+  paths:
+"""
+        entries = self.parser.parse(content, 'fish')
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0].command, 'npm')
+        self.assertEqual(entries[1].command, 'git')
+
+    def test_ignore_patterns_via_filter(self):
+        """测试通过filter_entries过滤命令"""
         content = """cd /home
 ls -la
 npm install
 pwd
 git status
 """
-        entries = parser.parse_bash_history(content)
+        entries = self.parser.parse(content, 'bash')
         self.assertEqual(len(entries), 5)
         
         ignore_patterns = ['cd', 'ls', 'pwd']
@@ -84,6 +122,11 @@ git status
         self.assertEqual(len(filtered), 2)
         self.assertEqual(filtered[0].command, 'npm')
         self.assertEqual(filtered[1].command, 'git')
+
+    def test_invalid_shell_type(self):
+        """测试无效的Shell类型"""
+        with self.assertRaises(ValueError):
+            self.parser.parse("npm install", 'invalid_shell')
 
     def test_command_line_splitting(self):
         """测试命令行参数分割"""
@@ -174,6 +217,23 @@ class TestCommandAnalyzer(unittest.TestCase):
         self.assertEqual(npm_stats.arg_combos['run dev'], 3)
         self.assertEqual(npm_stats.arg_combos['run build'], 2)
 
+    def test_preserve_arg_values(self):
+        """测试保留参数具体值"""
+        entries = [
+            self.create_entry('curl', ['https://api.example.com/v1']),
+            self.create_entry('curl', ['https://api.test.com/v2']),
+            self.create_entry('curl', ['http://localhost:8080']),
+        ]
+
+        analyzer_without_preserve = CommandAnalyzer(preserve_arg_values=False)
+        stats_without, _ = analyzer_without_preserve.analyze(entries)
+        self.assertIn('<url>', list(stats_without['curl'].arg_combos.keys())[0])
+
+        analyzer_with_preserve = CommandAnalyzer(preserve_arg_values=True)
+        stats_with, _ = analyzer_with_preserve.analyze(entries)
+        self.assertIn('https://api.example.com/v1', stats_with['curl'].arg_combos)
+        self.assertIn('https://api.test.com/v2', stats_with['curl'].arg_combos)
+
     def test_directory_stats(self):
         """测试目录统计"""
         entries = [
@@ -193,13 +253,13 @@ class TestCommandAnalyzer(unittest.TestCase):
         self.assertEqual(directory_stats['/home/user/project-api'].commands['python'], 2)
 
 
-class TestDirectoryContextTracker(unittest.TestCase):
-    """测试目录上下文追踪器"""
+class TestDirectoryTracker(unittest.TestCase):
+    """测试目录追踪器（简化版，只支持cd）"""
 
     def setUp(self):
         """设置测试环境"""
-        self.tracker = DirectoryContextTracker()
-        self.parser = HistoryParser(ignore_patterns=[])
+        self.tracker = DirectoryTracker()
+        self.parser = HistoryParser()
 
     def create_entry(self, command: str, args: list = None) -> CommandEntry:
         """创建测试用的命令条目"""
@@ -240,14 +300,14 @@ class TestDirectoryContextTracker(unittest.TestCase):
         self.assertEqual(processed[1].directory, '/home/user/project-web')
         self.assertEqual(processed[3].directory, os.path.expanduser('~'))
 
-    def test_pushd_and_popd(self):
-        """测试pushd和popd命令"""
+    def test_cd_dash(self):
+        """测试 cd - 切换到上一个目录"""
         entries = [
-            self.create_entry('pushd', ['/home/user/project-web']),
+            self.create_entry('cd', ['/home/user/project-web']),
             self.create_entry('npm', ['install']),
-            self.create_entry('pushd', ['/home/user/project-api']),
+            self.create_entry('cd', ['/home/user/project-api']),
             self.create_entry('python', ['manage.py', 'runserver']),
-            self.create_entry('popd', []),
+            self.create_entry('cd', ['-']),
             self.create_entry('npm', ['run', 'build']),
         ]
 
@@ -256,6 +316,142 @@ class TestDirectoryContextTracker(unittest.TestCase):
         self.assertEqual(processed[1].directory, '/home/user/project-web')
         self.assertEqual(processed[3].directory, '/home/user/project-api')
         self.assertEqual(processed[5].directory, '/home/user/project-web')
+
+    def test_directory_mappings(self):
+        """测试目录路径映射别名"""
+        mappings = {
+            '/home/user/very/long/path/to/project-web': '~/web',
+            '/home/user/another/path/project-api': '~/api',
+        }
+        tracker_with_mappings = DirectoryTracker(mappings)
+        
+        entries = [
+            self.create_entry('cd', ['/home/user/very/long/path/to/project-web']),
+            self.create_entry('npm', ['run', 'dev']),
+            self.create_entry('cd', ['/home/user/another/path/project-api']),
+            self.create_entry('python', ['manage.py', 'runserver']),
+        ]
+
+        processed = tracker_with_mappings.process_entries(entries)
+
+        self.assertEqual(processed[1].directory, '~/web')
+        self.assertEqual(processed[3].directory, '~/api')
+
+    def test_directory_mappings_subpath(self):
+        """测试子路径的目录映射"""
+        mappings = {
+            '/home/user/work': '~/work',
+        }
+        tracker_with_mappings = DirectoryTracker(mappings)
+        
+        entries = [
+            self.create_entry('cd', ['/home/user/work/projects/web']),
+            self.create_entry('npm', ['run', 'dev']),
+        ]
+
+        processed = tracker_with_mappings.process_entries(entries)
+
+        self.assertEqual(processed[1].directory, '~/work/projects/web')
+
+
+class TestConfig(unittest.TestCase):
+    """测试配置类"""
+
+    def test_default_ignore_list(self):
+        """测试默认忽略列表"""
+        config = Config()
+        
+        for cmd in DEFAULT_IGNORE_COMMANDS:
+            self.assertIn(cmd, config.ignore_commands, f"{cmd} 应该在默认忽略列表中")
+
+    def test_custom_ignore_list_from_file(self):
+        """测试从文件加载自定义忽略列表"""
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json_content = '''{
+                "ignore_commands": ["custom_cmd", "test_cmd", "debug"]
+            }'''
+            f.write(json_content)
+            temp_path = f.name
+
+        try:
+            config = Config.from_file(temp_path)
+            self.assertEqual(config.ignore_commands, ["custom_cmd", "test_cmd", "debug"])
+        finally:
+            os.unlink(temp_path)
+
+    def test_directory_mappings_from_file(self):
+        """测试从文件加载目录映射"""
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json_content = '''{
+                "ignore_commands": ["cd", "ls"],
+                "directory_mappings": {
+                    "/home/user/long/path": "~/short",
+                    "/home/user/another": "~/other"
+                }
+            }'''
+            f.write(json_content)
+            temp_path = f.name
+
+        try:
+            config = Config.from_file(temp_path)
+            self.assertEqual(config.ignore_commands, ["cd", "ls"])
+            self.assertEqual(config.directory_mappings['/home/user/long/path'], '~/short')
+            self.assertEqual(config.directory_mappings['/home/user/another'], '~/other')
+        finally:
+            os.unlink(temp_path)
+
+    def test_save_config(self):
+        """测试保存配置"""
+        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as f:
+            temp_path = f.name
+
+        try:
+            config = Config()
+            config.ignore_commands = ['cmd1', 'cmd2']
+            config.directory_mappings = {'/old/path': '/new/path'}
+            config.save(temp_path)
+
+            loaded = Config.from_file(temp_path)
+            self.assertEqual(loaded.ignore_commands, ['cmd1', 'cmd2'])
+            self.assertEqual(loaded.directory_mappings, {'/old/path': '/new/path'})
+        finally:
+            os.unlink(temp_path)
+
+
+class TestDetectionFunctions(unittest.TestCase):
+    """测试检测函数"""
+
+    def test_detect_shell_type_by_filename(self):
+        """测试根据文件名检测Shell类型"""
+        test_cases = [
+            ('/home/user/.bash_history', 'bash'),
+            ('/home/user/.zsh_history', 'zsh'),
+            ('/home/user/.config/fish/fish_history', 'fish'),
+            ('history.txt', None),
+            ('.history', 'bash'),
+        ]
+
+        for filepath, expected in test_cases:
+            with self.subTest(filepath=filepath):
+                result = detect_shell_type_by_filename(filepath)
+                self.assertEqual(result, expected)
+
+    def test_detect_output_format(self):
+        """测试根据文件后缀检测输出格式"""
+        test_cases = [
+            ('output.md', 'markdown'),
+            ('output.markdown', 'markdown'),
+            ('output.html', 'html'),
+            ('output.htm', 'html'),
+            ('output.txt', 'markdown'),
+            (None, 'markdown'),
+            ('', 'markdown'),
+        ]
+
+        for filepath, expected in test_cases:
+            with self.subTest(filepath=filepath):
+                result = detect_output_format(filepath, 'markdown')
+                self.assertEqual(result, expected)
 
 
 class TestIntegrationWithSampleData(unittest.TestCase):
@@ -270,19 +466,18 @@ class TestIntegrationWithSampleData(unittest.TestCase):
 
     def setUp(self):
         """设置测试环境"""
-        self.parser = HistoryParser(ignore_patterns=[])
-        self.ignore_patterns = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history']
+        self.parser = HistoryParser()
+        self.ignore_patterns = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history', 'dirs']
         self.analyzer = CommandAnalyzer()
-        self.tracker = DirectoryContextTracker()
+        self.tracker = DirectoryTracker()
 
     def _filter_entries(self, entries):
         """过滤掉应该忽略的命令"""
-        filter_parser = HistoryParser(self.ignore_patterns)
-        return [entry for entry in entries if not filter_parser.should_ignore(entry.full_command)]
+        return filter_entries(entries, self.ignore_patterns)
 
     def test_full_workflow(self):
         """测试完整工作流"""
-        entries = self.parser.parse_bash_history(self.sample_content)
+        entries = self.parser.parse(self.sample_content, 'bash')
         self.assertGreater(len(entries), 0, "应该解析出至少一条命令")
 
         entries_with_dir = self.tracker.process_entries(entries)
@@ -293,7 +488,7 @@ class TestIntegrationWithSampleData(unittest.TestCase):
 
     def test_expected_command_frequencies(self):
         """验证预期的命令频率"""
-        entries = self.parser.parse_bash_history(self.sample_content)
+        entries = self.parser.parse(self.sample_content, 'bash')
         entries_with_dir = self.tracker.process_entries(entries)
         filtered_entries = self._filter_entries(entries_with_dir)
         command_stats, _ = self.analyzer.analyze(filtered_entries)
@@ -314,7 +509,7 @@ class TestIntegrationWithSampleData(unittest.TestCase):
 
     def test_directory_grouping(self):
         """验证目录分组"""
-        entries = self.parser.parse_bash_history(self.sample_content)
+        entries = self.parser.parse(self.sample_content, 'bash')
         entries_with_dir = self.tracker.process_entries(entries)
         filtered_entries = self._filter_entries(entries_with_dir)
         _, directory_stats = self.analyzer.analyze(filtered_entries)
@@ -339,7 +534,7 @@ class TestIntegrationWithSampleData(unittest.TestCase):
 
     def test_arg_combos_for_npm(self):
         """验证npm的参数组合"""
-        entries = self.parser.parse_bash_history(self.sample_content)
+        entries = self.parser.parse(self.sample_content, 'bash')
         entries_with_dir = self.tracker.process_entries(entries)
         filtered_entries = self._filter_entries(entries_with_dir)
         command_stats, _ = self.analyzer.analyze(filtered_entries)
@@ -363,7 +558,7 @@ class TestIntegrationWithSampleData(unittest.TestCase):
 
     def test_output_generator(self):
         """测试输出生成器"""
-        entries = self.parser.parse_bash_history(self.sample_content)
+        entries = self.parser.parse(self.sample_content, 'bash')
         entries_with_dir = self.tracker.process_entries(entries)
         filtered_entries = self._filter_entries(entries_with_dir)
         command_stats, directory_stats = self.analyzer.analyze(filtered_entries)
@@ -388,50 +583,6 @@ class TestIntegrationWithSampleData(unittest.TestCase):
         self.assertIn('<table>', html, "HTML应该包含表格")
 
 
-class TestConfigManager(unittest.TestCase):
-    """测试配置管理器"""
-
-    def test_default_ignore_list(self):
-        """测试默认忽略列表"""
-        config = ConfigManager()
-        default_ignore = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history']
-
-        for cmd in default_ignore:
-            self.assertIn(cmd, config.ignore_patterns, f"{cmd} 应该在默认忽略列表中")
-
-    def test_custom_ignore_list(self):
-        """测试自定义忽略列表"""
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
-            json_content = '''{
-                "ignore_commands": ["custom_cmd", "test_cmd", "debug"]
-            }'''
-            f.write(json_content)
-            temp_path = f.name
-
-        try:
-            config = ConfigManager(temp_path)
-            self.assertEqual(config.ignore_patterns, ["custom_cmd", "test_cmd", "debug"])
-        finally:
-            os.unlink(temp_path)
-
-    def test_save_config(self):
-        """测试保存配置"""
-        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as f:
-            temp_path = f.name
-
-        try:
-            config = ConfigManager()
-            config.ignore_patterns = ['cmd1', 'cmd2']
-            config.custom_dir_mappings = {'/old/path': '/new/path'}
-            config.save(temp_path)
-
-            loaded = ConfigManager(temp_path)
-            self.assertEqual(loaded.ignore_patterns, ['cmd1', 'cmd2'])
-            self.assertEqual(loaded.custom_dir_mappings, {'/old/path': '/new/path'})
-        finally:
-            os.unlink(temp_path)
-
-
 def run_tests():
     """运行所有测试"""
     print("=" * 60)
@@ -443,9 +594,10 @@ def run_tests():
 
     suite.addTests(loader.loadTestsFromTestCase(TestHistoryParser))
     suite.addTests(loader.loadTestsFromTestCase(TestCommandAnalyzer))
-    suite.addTests(loader.loadTestsFromTestCase(TestDirectoryContextTracker))
+    suite.addTests(loader.loadTestsFromTestCase(TestDirectoryTracker))
+    suite.addTests(loader.loadTestsFromTestCase(TestConfig))
+    suite.addTests(loader.loadTestsFromTestCase(TestDetectionFunctions))
     suite.addTests(loader.loadTestsFromTestCase(TestIntegrationWithSampleData))
-    suite.addTests(loader.loadTestsFromTestCase(TestConfigManager))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

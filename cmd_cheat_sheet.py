@@ -9,9 +9,13 @@ import collections
 import os
 import re
 import json
+import sys
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
+
+
+DEFAULT_IGNORE_COMMANDS = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history', 'dirs']
 
 
 @dataclass
@@ -43,84 +47,176 @@ class DirectoryStats:
 class HistoryParser:
     """Shell历史记录解析器"""
     
-    def __init__(self, ignore_patterns: List[str] = None):
-        self.ignore_patterns = ignore_patterns or []
-        self._compile_ignore_patterns()
+    def __init__(self):
+        pass
     
-    def _compile_ignore_patterns(self):
-        """编译忽略模式为正则表达式"""
-        self.compiled_ignore = [re.compile(pattern) for pattern in self.ignore_patterns]
+    def parse(self, content: str, shell_type: str) -> List[CommandEntry]:
+        """根据Shell类型解析历史记录"""
+        if shell_type == 'bash':
+            return self._parse_bash(content)
+        elif shell_type == 'zsh':
+            return self._parse_zsh(content)
+        elif shell_type == 'fish':
+            return self._parse_fish(content)
+        else:
+            raise ValueError(f"不支持的Shell类型: {shell_type}")
     
-    def should_ignore(self, command: str) -> bool:
-        """检查命令是否应该被忽略"""
-        cmd_base = command.split()[0] if command.split() else ""
-        for pattern in self.compiled_ignore:
-            if pattern.match(cmd_base) or pattern.match(command):
-                return True
-        return False
-    
-    def parse_bash_history(self, content: str) -> List[CommandEntry]:
-        """解析Bash历史记录格式"""
+    def _parse_bash(self, content: str) -> List[CommandEntry]:
+        """
+        解析Bash历史记录格式
+        支持带时间戳（# 1234567890）和不带时间戳的格式
+        按时间戳边界切分，正确处理多行命令
+        """
         entries = []
-        lines = content.split('\n')
-        i = 0
         
-        timestamp_pattern = re.compile(r'^#\s*(\d+)$')
+        timestamp_pattern = re.compile(r'^#\s*(\d+)\s*$', re.MULTILINE)
         
-        while i < len(lines):
-            line = lines[i].strip()
-            
-            if not line:
-                i += 1
-                continue
-            
-            timestamp_match = timestamp_pattern.match(line)
-            if timestamp_match:
-                timestamp = datetime.fromtimestamp(int(timestamp_match.group(1)))
-                i += 1
-                if i < len(lines):
-                    cmd_line = lines[i].strip()
-                    if cmd_line:
-                        entry = self._parse_command_line(cmd_line)
-                        entry.timestamp = timestamp
-                        entries.append(entry)
-            elif line and not line.startswith('#'):
-                entry = self._parse_command_line(line)
-                entries.append(entry)
-            
-            i += 1
+        has_timestamps = timestamp_pattern.search(content) is not None
+        
+        if has_timestamps:
+            entries = self._parse_by_timestamp_boundaries(content, timestamp_pattern)
+        else:
+            entries = self._parse_simple_lines(content)
         
         return entries
     
-    def parse_zsh_history(self, content: str) -> List[CommandEntry]:
-        """解析Zsh历史记录格式（扩展格式）"""
+    def _parse_by_timestamp_boundaries(
+        self, 
+        content: str, 
+        timestamp_pattern: re.Pattern
+    ) -> List[CommandEntry]:
+        """
+        按时间戳边界切分命令，正确处理跨行命令
+        """
+        entries = []
+        
+        matches = list(timestamp_pattern.finditer(content))
+        
+        if not matches:
+            return self._parse_simple_lines(content)
+        
+        for i, match in enumerate(matches):
+            timestamp = datetime.fromtimestamp(int(match.group(1)))
+            cmd_start = match.end()
+            
+            if i < len(matches) - 1:
+                cmd_end = matches[i + 1].start()
+            else:
+                cmd_end = len(content)
+            
+            cmd_content = content[cmd_start:cmd_end].strip()
+            
+            if cmd_content:
+                lines = cmd_content.split('\n')
+                cmd_lines = []
+                for line in lines:
+                    stripped = line.rstrip('\\')
+                    if stripped:
+                        cmd_lines.append(stripped)
+                
+                full_cmd = ' '.join(cmd_lines).strip()
+                
+                if full_cmd:
+                    entry = self._parse_command_line(full_cmd)
+                    entry.timestamp = timestamp
+                    entries.append(entry)
+        
+        return entries
+    
+    def _parse_simple_lines(self, content: str) -> List[CommandEntry]:
+        """
+        解析不带时间戳的简单行格式
+        处理续行符（行尾\）
+        """
+        entries = []
+        lines = content.split('\n')
+        
+        current_cmd_parts = []
+        
+        for line in lines:
+            stripped = line.strip()
+            
+            if not stripped:
+                continue
+            
+            if stripped.endswith('\\'):
+                current_cmd_parts.append(stripped[:-1].strip())
+            else:
+                current_cmd_parts.append(stripped)
+                full_cmd = ' '.join(current_cmd_parts).strip()
+                
+                if full_cmd:
+                    entry = self._parse_command_line(full_cmd)
+                    entries.append(entry)
+                
+                current_cmd_parts = []
+        
+        if current_cmd_parts:
+            full_cmd = ' '.join(current_cmd_parts).strip()
+            if full_cmd:
+                entry = self._parse_command_line(full_cmd)
+                entries.append(entry)
+        
+        return entries
+    
+    def _parse_zsh(self, content: str) -> List[CommandEntry]:
+        """
+        解析Zsh历史记录格式（扩展格式）
+        格式: : 时间戳:持续时间;命令
+        正确处理跨行命令（命令中可能包含\n）
+        """
         entries = []
         
         zsh_pattern = re.compile(
-            r': (\d+):(\d+);(.*?)(?=$|: \d+:\d+;)',
-            re.MULTILINE | re.DOTALL
+            r': (\d+):(\d+);',
+            re.MULTILINE
         )
         
-        for match in zsh_pattern.finditer(content):
-            timestamp = datetime.fromtimestamp(int(match.group(1)))
-            command = match.group(3).strip()
-            
-            if command:
-                entry = self._parse_command_line(command)
-                entry.timestamp = timestamp
-                entries.append(entry)
+        matches = list(zsh_pattern.finditer(content))
         
-        if not entries:
-            entries = self.parse_bash_history(content)
+        if not matches:
+            return self._parse_bash(content)
+        
+        for i, match in enumerate(matches):
+            timestamp = datetime.fromtimestamp(int(match.group(1)))
+            cmd_start = match.end()
+            
+            if i < len(matches) - 1:
+                cmd_end = matches[i + 1].start()
+            else:
+                cmd_end = len(content)
+            
+            cmd_content = content[cmd_start:cmd_end].strip()
+            
+            if cmd_content:
+                lines = cmd_content.split('\n')
+                cmd_lines = []
+                for line in lines:
+                    stripped = line.rstrip('\\')
+                    if stripped:
+                        cmd_lines.append(stripped)
+                
+                full_cmd = ' '.join(cmd_lines).strip()
+                
+                if full_cmd:
+                    entry = self._parse_command_line(full_cmd)
+                    entry.timestamp = timestamp
+                    entries.append(entry)
         
         return entries
     
-    def parse_fish_history(self, content: str) -> List[CommandEntry]:
-        """解析Fish历史记录格式"""
+    def _parse_fish(self, content: str) -> List[CommandEntry]:
+        """
+        解析Fish历史记录格式
+        格式:
+        - cmd: 命令
+          when: 时间戳
+          paths: ...
+        """
         entries = []
         
         fish_pattern = re.compile(
-            r'- cmd: (.*?)\s*when: (\d+)\s*paths:',
+            r'- cmd: (.*?)\s*when: (\d+)\s*(?:paths:.*?)?(?=$|- cmd:)',
             re.MULTILINE | re.DOTALL
         )
         
@@ -134,7 +230,7 @@ class HistoryParser:
                 entries.append(entry)
         
         if not entries:
-            entries = self.parse_bash_history(content)
+            return self._parse_bash(content)
         
         return entries
     
@@ -194,12 +290,93 @@ class HistoryParser:
         return parts
 
 
+class DirectoryTracker:
+    """
+    目录上下文追踪器
+    简化版本：只支持cd命令（更可靠）
+    支持directory_mappings路径别名映射
+    """
+    
+    def __init__(self, directory_mappings: Dict[str, str] = None):
+        self.current_directory = os.path.expanduser("~")
+        self.directory_mappings = directory_mappings or {}
+        self.previous_directory = None
+    
+    def process_entries(self, entries: List[CommandEntry]) -> List[CommandEntry]:
+        """处理命令列表，推断每个命令的执行目录"""
+        self.current_directory = os.path.expanduser("~")
+        self.previous_directory = None
+        
+        processed_entries = []
+        
+        for entry in entries:
+            mapped_dir = self._apply_mappings(self.current_directory)
+            entry.directory = mapped_dir
+            processed_entries.append(entry)
+            
+            self._update_directory(entry)
+        
+        return processed_entries
+    
+    def _apply_mappings(self, directory: str) -> str:
+        """应用目录路径映射别名"""
+        if not self.directory_mappings:
+            return directory
+        
+        normalized_dir = os.path.normpath(directory)
+        
+        for pattern, alias in self.directory_mappings.items():
+            normalized_pattern = os.path.normpath(pattern)
+            
+            if normalized_dir == normalized_pattern:
+                return alias
+            
+            if normalized_dir.startswith(normalized_pattern + os.sep):
+                relative = normalized_dir[len(normalized_pattern):].lstrip(os.sep)
+                return os.path.join(alias, relative)
+        
+        return directory
+    
+    def _update_directory(self, entry: CommandEntry):
+        """根据命令更新当前目录 - 只支持cd"""
+        cmd = entry.command
+        
+        if cmd == 'cd':
+            self._handle_cd(entry.args)
+    
+    def _handle_cd(self, args: List[str]):
+        """处理cd命令"""
+        old_directory = self.current_directory
+        
+        if not args:
+            self.current_directory = os.path.expanduser("~")
+            self.previous_directory = old_directory
+            return
+        
+        target = args[0]
+        
+        if target == '-':
+            if self.previous_directory is not None:
+                temp = self.current_directory
+                self.current_directory = self.previous_directory
+                self.previous_directory = temp
+        else:
+            if target.startswith('~'):
+                target = os.path.expanduser(target)
+            elif not os.path.isabs(target):
+                target = os.path.join(self.current_directory, target)
+            
+            self.current_directory = os.path.normpath(target)
+            self.previous_directory = old_directory
+
+
 class CommandAnalyzer:
     """命令分析器，统计频率和模式"""
     
-    def __init__(self):
+    def __init__(self, preserve_arg_values: bool = False):
         self.command_stats: Dict[str, CommandStats] = {}
         self.directory_stats: Dict[str, DirectoryStats] = {}
+        self.preserve_arg_values = preserve_arg_values
     
     def analyze(self, entries: List[CommandEntry]) -> Tuple[Dict[str, CommandStats], Dict[str, DirectoryStats]]:
         """分析命令记录"""
@@ -246,12 +423,17 @@ class CommandAnalyzer:
         if not args:
             return ""
         
+        if self.preserve_arg_values:
+            return ' '.join(args)
+        
         processed_args = []
         for arg in args:
             if arg.startswith('-'):
                 processed_args.append(arg)
             elif re.match(r'^[\d.]+$', arg):
                 processed_args.append('<number>')
+            elif re.match(r'^https?://', arg):
+                processed_args.append('<url>')
             elif '/' in arg or '\\' in arg:
                 processed_args.append('<path>')
             elif re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', arg):
@@ -503,130 +685,91 @@ class OutputGenerator:
         return '\n'.join(html_parts)
 
 
-class DirectoryContextTracker:
-    """目录上下文追踪器，分析cd命令来推断目录变化"""
+class Config:
+    """配置类"""
     
     def __init__(self):
-        self.current_directory = os.path.expanduser("~")
-        self.directory_stack = [self.current_directory]
+        self.ignore_commands: List[str] = DEFAULT_IGNORE_COMMANDS.copy()
+        self.directory_mappings: Dict[str, str] = {}
     
-    def process_entries(self, entries: List[CommandEntry]) -> List[CommandEntry]:
-        """处理命令列表，推断每个命令的执行目录"""
-        self.current_directory = os.path.expanduser("~")
-        self.directory_stack = [self.current_directory]
+    @classmethod
+    def from_file(cls, config_file: str) -> 'Config':
+        """从配置文件加载"""
+        config = cls()
         
-        processed_entries = []
-        
-        for entry in entries:
-            entry.directory = self.current_directory
-            processed_entries.append(entry)
-            
-            self._update_directory(entry)
-        
-        return processed_entries
-    
-    def _update_directory(self, entry: CommandEntry):
-        """根据命令更新当前目录"""
-        cmd = entry.command
-        
-        if cmd == 'cd':
-            self._handle_cd(entry.args)
-        elif cmd == 'pushd':
-            self._handle_pushd(entry.args)
-        elif cmd == 'popd':
-            self._handle_popd()
-    
-    def _handle_cd(self, args: List[str]):
-        """处理cd命令"""
-        if not args:
-            self.current_directory = os.path.expanduser("~")
-            return
-        
-        target = args[0]
-        
-        if target == '-':
-            if len(self.directory_stack) >= 2:
-                self.current_directory = self.directory_stack[-2]
-        else:
-            if target.startswith('~'):
-                target = os.path.expanduser(target)
-            elif not os.path.isabs(target):
-                target = os.path.join(self.current_directory, target)
-            
-            self.current_directory = os.path.normpath(target)
-        
-        self.directory_stack.append(self.current_directory)
-    
-    def _handle_pushd(self, args: List[str]):
-        """处理pushd命令"""
-        if args:
-            target = args[0]
-            if target.startswith('~'):
-                target = os.path.expanduser(target)
-            elif not os.path.isabs(target):
-                target = os.path.join(self.current_directory, target)
-            
-            self.current_directory = os.path.normpath(target)
-        
-        self.directory_stack.append(self.current_directory)
-    
-    def _handle_popd(self):
-        """处理popd命令"""
-        if len(self.directory_stack) > 1:
-            self.directory_stack.pop()
-            self.current_directory = self.directory_stack[-1]
-
-
-class ConfigManager:
-    """配置管理器"""
-    
-    DEFAULT_IGNORE = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history']
-    
-    def __init__(self, config_file: str = None):
-        self.config_file = config_file
-        self.ignore_patterns: List[str] = self.DEFAULT_IGNORE.copy()
-        self.custom_dir_mappings: Dict[str, str] = {}
-        
-        if config_file and os.path.exists(config_file):
-            self._load_config(config_file)
-    
-    def _load_config(self, config_file: str):
-        """从文件加载配置"""
         try:
             with open(config_file, 'r', encoding='utf-8') as f:
-                config = json.load(f)
+                data = json.load(f)
             
-            if 'ignore_commands' in config:
-                self.ignore_patterns = config['ignore_commands']
+            if 'ignore_commands' in data:
+                config.ignore_commands = data['ignore_commands']
             
-            if 'directory_mappings' in config:
-                self.custom_dir_mappings = config['directory_mappings']
+            if 'directory_mappings' in data:
+                config.directory_mappings = data['directory_mappings']
                 
         except (json.JSONDecodeError, IOError) as e:
-            print(f"警告: 无法加载配置文件 {config_file}: {e}")
-    
-    def save(self, config_file: str = None):
-        """保存配置到文件"""
-        target_file = config_file or self.config_file
-        if not target_file:
-            raise ValueError("未指定配置文件路径")
+            print(f"警告: 无法加载配置文件 {config_file}: {e}", file=sys.stderr)
         
-        config = {
-            'ignore_commands': self.ignore_patterns,
-            'directory_mappings': self.custom_dir_mappings
+        return config
+    
+    def save(self, config_file: str):
+        """保存配置到文件"""
+        data = {
+            'ignore_commands': self.ignore_commands,
+            'directory_mappings': self.directory_mappings
         }
         
-        with open(target_file, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+        with open(config_file, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-def filter_entries(entries: List[CommandEntry], ignore_patterns: List[str]) -> List[CommandEntry]:
+def detect_shell_type_by_filename(file_path: str) -> Optional[str]:
+    """根据文件名检测Shell类型"""
+    filename = os.path.basename(file_path).lower()
+    
+    if 'zsh' in filename:
+        return 'zsh'
+    elif 'fish' in filename:
+        return 'fish'
+    elif 'bash' in filename or filename == '.history':
+        return 'bash'
+    
+    return None
+
+
+def detect_output_format(output_path: str, default: str = 'markdown') -> str:
+    """根据文件后缀检测输出格式"""
+    if not output_path:
+        return default
+    
+    ext = os.path.splitext(output_path)[1].lower()
+    
+    if ext in ['.md', '.markdown']:
+        return 'markdown'
+    elif ext in ['.html', '.htm']:
+        return 'html'
+    
+    return default
+
+
+def filter_entries(
+    entries: List[CommandEntry], 
+    ignore_patterns: List[str]
+) -> List[CommandEntry]:
     """过滤掉应该忽略的命令"""
     if not ignore_patterns:
         return entries
     
-    parser = HistoryParser(ignore_patterns)
-    return [entry for entry in entries if not parser.should_ignore(entry.full_command)]
+    compiled_patterns = [re.compile(pattern) for pattern in ignore_patterns]
+    
+    def should_ignore(entry: CommandEntry) -> bool:
+        cmd_base = entry.command
+        for pattern in compiled_patterns:
+            if pattern.match(cmd_base) or pattern.match(entry.full_command):
+                return True
+        return False
+    
+    return [entry for entry in entries if not should_ignore(entry)]
 
 
 def main():
@@ -637,74 +780,86 @@ def main():
         epilog='''
 示例用法:
   python cmd_cheat_sheet.py ~/.bash_history -o cheat_sheet.md
-  python cmd_cheat_sheet.py ~/.zsh_history -o cheat_sheet.html --format html
+  python cmd_cheat_sheet.py ~/.zsh_history -o cheat_sheet.html --shell zsh
   python cmd_cheat_sheet.py history.txt --ignore cd ls pwd --top 30
+  python cmd_cheat_sheet.py history.txt --preserve-args --config my_config.json
         '''
     )
     
     parser.add_argument('history_file', help='Shell历史记录文件路径')
     parser.add_argument('-o', '--output', help='输出文件路径 (默认: 标准输出)')
     parser.add_argument('--format', choices=['markdown', 'html', 'md', 'htm'], 
-                        default='markdown', help='输出格式 (默认: markdown)')
+                        help='输出格式 (默认: 根据文件后缀自动检测，否则为markdown)')
     parser.add_argument('--ignore', nargs='+', default=[],
-                        help='额外忽略的命令列表')
+                        help='忽略的命令列表 (完全覆盖配置文件和默认值)')
     parser.add_argument('--no-default-ignore', action='store_true',
                         help='不使用默认的忽略列表')
     parser.add_argument('--top', type=int, default=20,
                         help='显示前N个高频命令 (默认: 20)')
     parser.add_argument('--args-top', type=int, default=5,
                         help='每个命令显示前N个参数组合 (默认: 5)')
-    parser.add_argument('--shell', choices=['bash', 'zsh', 'fish', 'auto'],
-                        default='auto', help='指定Shell类型 (默认: 自动检测)')
+    parser.add_argument('--shell', choices=['bash', 'zsh', 'fish'],
+                        help='指定Shell类型 (必须指定，或通过文件名自动检测)')
     parser.add_argument('--no-directory-tracking', action='store_true',
                         help='禁用目录上下文追踪')
     parser.add_argument('--title', default='命令速查表',
                         help='生成的速查表标题 (默认: 命令速查表)')
     parser.add_argument('--config', help='配置文件路径')
+    parser.add_argument('--preserve-args', action='store_true',
+                        help='保留参数具体值 (不替换为<url>, <path>等占位符)')
     
     args = parser.parse_args()
     
-    config_manager = ConfigManager(args.config)
+    config = Config()
+    if args.config:
+        config = Config.from_file(args.config)
     
-    ignore_patterns = []
-    if not args.no_default_ignore:
-        ignore_patterns.extend(config_manager.ignore_patterns)
-    ignore_patterns.extend(args.ignore)
+    if args.ignore:
+        ignore_commands = args.ignore
+    elif args.no_default_ignore:
+        ignore_commands = []
+    else:
+        ignore_commands = config.ignore_commands
     
-    history_parser = HistoryParser([])
+    shell_type = args.shell
+    if not shell_type:
+        shell_type = detect_shell_type_by_filename(args.history_file)
+    
+    if not shell_type:
+        print("错误: 无法自动检测Shell类型，请使用 --shell 参数指定 (bash/zsh/fish)", file=sys.stderr)
+        return 1
+    
+    history_parser = HistoryParser()
     
     try:
         with open(args.history_file, 'r', encoding='utf-8', errors='replace') as f:
             content = f.read()
     except IOError as e:
-        print(f"错误: 无法读取历史文件 {args.history_file}: {e}")
+        print(f"错误: 无法读取历史文件 {args.history_file}: {e}", file=sys.stderr)
         return 1
     
-    shell_type = args.shell
-    if shell_type == 'auto':
-        shell_type = detect_shell_type(args.history_file)
-    
-    if shell_type == 'bash':
-        entries = history_parser.parse_bash_history(content)
-    elif shell_type == 'zsh':
-        entries = history_parser.parse_zsh_history(content)
-    elif shell_type == 'fish':
-        entries = history_parser.parse_fish_history(content)
-    else:
-        entries = history_parser.parse_bash_history(content)
+    try:
+        entries = history_parser.parse(content, shell_type)
+    except ValueError as e:
+        print(f"错误: {e}", file=sys.stderr)
+        return 1
     
     if not args.no_directory_tracking:
-        dir_tracker = DirectoryContextTracker()
+        dir_tracker = DirectoryTracker(config.directory_mappings)
         entries = dir_tracker.process_entries(entries)
     
-    entries = filter_entries(entries, ignore_patterns)
+    entries = filter_entries(entries, ignore_commands)
     
-    analyzer = CommandAnalyzer()
+    analyzer = CommandAnalyzer(preserve_arg_values=args.preserve_args)
     command_stats, directory_stats = analyzer.analyze(entries)
+    
+    if args.format:
+        output_format = args.format.lower()
+    else:
+        output_format = detect_output_format(args.output, 'markdown')
     
     output_gen = OutputGenerator(command_limit=args.top, arg_limit=args.args_top)
     
-    output_format = args.format.lower()
     if output_format in ['md', 'markdown']:
         output_content = output_gen.generate_markdown(
             command_stats, directory_stats, args.title
@@ -720,26 +875,12 @@ def main():
                 f.write(output_content)
             print(f"速查表已生成: {args.output}")
         except IOError as e:
-            print(f"错误: 无法写入输出文件 {args.output}: {e}")
+            print(f"错误: 无法写入输出文件 {args.output}: {e}", file=sys.stderr)
             return 1
     else:
         print(output_content)
     
     return 0
-
-
-def detect_shell_type(file_path: str) -> str:
-    """根据文件名检测Shell类型"""
-    filename = os.path.basename(file_path).lower()
-    
-    if 'zsh' in filename:
-        return 'zsh'
-    elif 'fish' in filename:
-        return 'fish'
-    elif 'bash' in filename or filename == '.history':
-        return 'bash'
-    
-    return 'bash'
 
 
 if __name__ == '__main__':
