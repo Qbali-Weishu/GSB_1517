@@ -23,6 +23,7 @@ from cmd_cheat_sheet import (
     filter_entries,
     detect_shell_type_by_filename,
     detect_output_format,
+    PathReplaceLevel,
     DEFAULT_IGNORE_COMMANDS,
 )
 
@@ -72,6 +73,23 @@ git status
         self.assertEqual(entries[0].command, 'npm')
         self.assertEqual(entries[1].command, 'git')
 
+    def test_multiline_command_preserves_format(self):
+        """测试多行命令保留原始格式"""
+        content = """# 1713500000
+for i in 1 2 3
+do
+  echo $i
+done
+# 1713500010
+git status
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 2)
+        self.assertIn('for i in 1 2 3', entries[0].full_command)
+        self.assertIn('do', entries[0].full_command)
+        self.assertIn('echo $i', entries[0].full_command)
+        self.assertIn('done', entries[0].full_command)
+
     def test_parse_zsh_history_format(self):
         """测试解析Zsh历史记录格式"""
         content = """: 1713500000:0;npm install
@@ -90,6 +108,21 @@ git status
 """
         entries = self.parser.parse(content, 'zsh')
         self.assertEqual(len(entries), 2)
+
+    def test_timestamps_out_of_order_are_sorted(self):
+        """测试乱序的时间戳会被排序"""
+        content = """# 1713500100
+third command
+# 1713500000
+first command
+# 1713500050
+second command
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0].command, 'first')
+        self.assertEqual(entries[1].command, 'second')
+        self.assertEqual(entries[2].command, 'third')
 
     def test_parse_fish_history_format(self):
         """测试解析Fish历史记录格式"""
@@ -122,6 +155,24 @@ git status
         self.assertEqual(len(filtered), 2)
         self.assertEqual(filtered[0].command, 'npm')
         self.assertEqual(filtered[1].command, 'git')
+
+    def test_ignore_patterns_with_regex(self):
+        """测试忽略模式支持正则表达式"""
+        content = """git status
+git commit -m test
+git push
+npm install
+docker run
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 5)
+        
+        ignore_patterns = ['^git.*']
+        filtered = filter_entries(entries, ignore_patterns)
+        
+        self.assertEqual(len(filtered), 2)
+        self.assertEqual(filtered[0].command, 'npm')
+        self.assertEqual(filtered[1].command, 'docker')
 
     def test_invalid_shell_type(self):
         """测试无效的Shell类型"""
@@ -234,6 +285,54 @@ class TestCommandAnalyzer(unittest.TestCase):
         self.assertIn('https://api.example.com/v1', stats_with['curl'].arg_combos)
         self.assertIn('https://api.test.com/v2', stats_with['curl'].arg_combos)
 
+    def test_path_replace_full(self):
+        """测试路径全替换"""
+        entries = [
+            self.create_entry('cat', ['/home/user/docs/file.txt']),
+            self.create_entry('cat', ['/tmp/other.log']),
+        ]
+
+        analyzer = CommandAnalyzer(path_replace_level=PathReplaceLevel.FULL)
+        stats, _ = analyzer.analyze(entries)
+        
+        self.assertIn('<path>', stats['cat'].arg_combos)
+        self.assertEqual(stats['cat'].arg_combos['<path>'], 2)
+
+    def test_path_replace_basename(self):
+        """测试路径保留文件名"""
+        entries = [
+            self.create_entry('cat', ['/home/user/docs/file.txt']),
+            self.create_entry('cat', ['/tmp/other.log']),
+        ]
+
+        analyzer = CommandAnalyzer(path_replace_level=PathReplaceLevel.KEEP_BASENAME)
+        stats, _ = analyzer.analyze(entries)
+        
+        self.assertIn('<path>/file.txt', stats['cat'].arg_combos)
+        self.assertIn('<path>/other.log', stats['cat'].arg_combos)
+
+    def test_path_replace_last_two(self):
+        """测试路径保留最后两级"""
+        entries = [
+            self.create_entry('cat', ['/home/user/docs/file.txt']),
+        ]
+
+        analyzer = CommandAnalyzer(path_replace_level=PathReplaceLevel.KEEP_LAST_TWO)
+        stats, _ = analyzer.analyze(entries)
+        
+        self.assertIn('<path>/docs/file.txt', stats['cat'].arg_combos)
+
+    def test_path_replace_none(self):
+        """测试路径不替换"""
+        entries = [
+            self.create_entry('cat', ['/home/user/docs/file.txt']),
+        ]
+
+        analyzer = CommandAnalyzer(path_replace_level=PathReplaceLevel.NONE)
+        stats, _ = analyzer.analyze(entries)
+        
+        self.assertIn('/home/user/docs/file.txt', stats['cat'].arg_combos)
+
     def test_directory_stats(self):
         """测试目录统计"""
         entries = [
@@ -316,6 +415,22 @@ class TestDirectoryTracker(unittest.TestCase):
         self.assertEqual(processed[1].directory, '/home/user/project-web')
         self.assertEqual(processed[3].directory, '/home/user/project-api')
         self.assertEqual(processed[5].directory, '/home/user/project-web')
+
+    def test_cd_dash_without_history_warns(self):
+        """测试 cd - 没有历史时发出警告"""
+        import warnings
+        
+        tracker = DirectoryTracker()
+        entries = [
+            self.create_entry('cd', ['-']),
+        ]
+        
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            tracker.process_entries(entries)
+            
+            self.assertEqual(len(w), 1)
+            self.assertIn('没有上一个目录记录', str(w[0].message))
 
     def test_directory_mappings(self):
         """测试目录路径映射别名"""
@@ -443,14 +558,14 @@ class TestDetectionFunctions(unittest.TestCase):
             ('output.markdown', 'markdown'),
             ('output.html', 'html'),
             ('output.htm', 'html'),
-            ('output.txt', 'markdown'),
-            (None, 'markdown'),
-            ('', 'markdown'),
+            ('output.txt', None),
+            (None, None),
+            ('', None),
         ]
 
         for filepath, expected in test_cases:
             with self.subTest(filepath=filepath):
-                result = detect_output_format(filepath, 'markdown')
+                result = detect_output_format(filepath)
                 self.assertEqual(result, expected)
 
 

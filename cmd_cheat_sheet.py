@@ -10,12 +10,22 @@ import os
 import re
 import json
 import sys
+import warnings
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
+from enum import Enum
 
 
 DEFAULT_IGNORE_COMMANDS = ['cd', 'ls', 'pwd', 'echo', 'exit', 'clear', 'history', 'dirs']
+
+
+class PathReplaceLevel(Enum):
+    """路径替换粒度级别"""
+    FULL = 'full'
+    KEEP_BASENAME = 'basename'
+    KEEP_LAST_TWO = 'last_two'
+    NONE = 'none'
 
 
 @dataclass
@@ -44,6 +54,15 @@ class DirectoryStats:
     commands: Dict[str, int] = field(default_factory=dict)
 
 
+@dataclass
+class RawCommand:
+    """原始命令数据，用于排序"""
+    timestamp: int
+    raw_content: str
+    start_pos: int = 0
+    end_pos: int = 0
+
+
 class HistoryParser:
     """Shell历史记录解析器"""
     
@@ -65,38 +84,34 @@ class HistoryParser:
         """
         解析Bash历史记录格式
         支持带时间戳（# 1234567890）和不带时间戳的格式
-        按时间戳边界切分，正确处理多行命令
+        按时间戳值排序（处理乱序）
+        保留命令原始格式
         """
-        entries = []
-        
         timestamp_pattern = re.compile(r'^#\s*(\d+)\s*$', re.MULTILINE)
         
         has_timestamps = timestamp_pattern.search(content) is not None
         
         if has_timestamps:
-            entries = self._parse_by_timestamp_boundaries(content, timestamp_pattern)
+            raw_commands = self._extract_timed_commands(content, timestamp_pattern)
+            raw_commands.sort(key=lambda x: x.timestamp)
+            return self._commands_from_raw(raw_commands)
         else:
-            entries = self._parse_simple_lines(content)
-        
-        return entries
+            return self._parse_simple_lines(content)
     
-    def _parse_by_timestamp_boundaries(
+    def _extract_timed_commands(
         self, 
         content: str, 
         timestamp_pattern: re.Pattern
-    ) -> List[CommandEntry]:
-        """
-        按时间戳边界切分命令，正确处理跨行命令
-        """
-        entries = []
-        
+    ) -> List[RawCommand]:
+        """提取带时间戳的原始命令（用于排序）"""
+        raw_commands = []
         matches = list(timestamp_pattern.finditer(content))
         
         if not matches:
-            return self._parse_simple_lines(content)
+            return []
         
         for i, match in enumerate(matches):
-            timestamp = datetime.fromtimestamp(int(match.group(1)))
+            timestamp = int(match.group(1))
             cmd_start = match.end()
             
             if i < len(matches) - 1:
@@ -104,24 +119,58 @@ class HistoryParser:
             else:
                 cmd_end = len(content)
             
-            cmd_content = content[cmd_start:cmd_end].strip()
+            raw_content = content[cmd_start:cmd_end]
+            raw_commands.append(RawCommand(
+                timestamp=timestamp,
+                raw_content=raw_content,
+                start_pos=cmd_start,
+                end_pos=cmd_end
+            ))
+        
+        return raw_commands
+    
+    def _commands_from_raw(self, raw_commands: List[RawCommand]) -> List[CommandEntry]:
+        """从原始命令数据创建CommandEntry列表"""
+        entries = []
+        
+        for raw in raw_commands:
+            cmd_content = raw.raw_content
+            lines = cmd_content.split('\n')
             
-            if cmd_content:
-                lines = cmd_content.split('\n')
-                cmd_lines = []
-                for line in lines:
-                    stripped = line.rstrip('\\')
-                    if stripped:
-                        cmd_lines.append(stripped)
-                
-                full_cmd = ' '.join(cmd_lines).strip()
-                
-                if full_cmd:
-                    entry = self._parse_command_line(full_cmd)
-                    entry.timestamp = timestamp
-                    entries.append(entry)
+            full_cmd_lines = []
+            for line in lines:
+                stripped = line.strip()
+                if stripped:
+                    full_cmd_lines.append(stripped)
+            
+            full_cmd_original = '\n'.join(full_cmd_lines).strip()
+            
+            if not full_cmd_original:
+                continue
+            
+            processed_cmd = self._process_continuation_lines(full_cmd_lines)
+            
+            if processed_cmd:
+                entry = self._parse_command_line(processed_cmd)
+                entry.full_command = full_cmd_original
+                entry.timestamp = datetime.fromtimestamp(raw.timestamp)
+                entries.append(entry)
         
         return entries
+    
+    def _process_continuation_lines(self, lines: List[str]) -> str:
+        """处理续行符（行尾\），但保留原始格式用于显示"""
+        if not lines:
+            return ""
+        
+        processed_parts = []
+        for line in lines:
+            if line.endswith('\\'):
+                processed_parts.append(line[:-1].strip())
+            else:
+                processed_parts.append(line.strip())
+        
+        return ' '.join(processed_parts).strip()
     
     def _parse_simple_lines(self, content: str) -> List[CommandEntry]:
         """
@@ -131,7 +180,7 @@ class HistoryParser:
         entries = []
         lines = content.split('\n')
         
-        current_cmd_parts = []
+        current_cmd_lines = []
         
         for line in lines:
             stripped = line.strip()
@@ -140,21 +189,26 @@ class HistoryParser:
                 continue
             
             if stripped.endswith('\\'):
-                current_cmd_parts.append(stripped[:-1].strip())
+                current_cmd_lines.append(stripped)
             else:
-                current_cmd_parts.append(stripped)
-                full_cmd = ' '.join(current_cmd_parts).strip()
+                current_cmd_lines.append(stripped)
                 
-                if full_cmd:
-                    entry = self._parse_command_line(full_cmd)
+                full_cmd_original = '\n'.join(current_cmd_lines)
+                processed_cmd = self._process_continuation_lines(current_cmd_lines)
+                
+                if processed_cmd:
+                    entry = self._parse_command_line(processed_cmd)
+                    entry.full_command = full_cmd_original
                     entries.append(entry)
                 
-                current_cmd_parts = []
+                current_cmd_lines = []
         
-        if current_cmd_parts:
-            full_cmd = ' '.join(current_cmd_parts).strip()
-            if full_cmd:
-                entry = self._parse_command_line(full_cmd)
+        if current_cmd_lines:
+            full_cmd_original = '\n'.join(current_cmd_lines)
+            processed_cmd = self._process_continuation_lines(current_cmd_lines)
+            if processed_cmd:
+                entry = self._parse_command_line(processed_cmd)
+                entry.full_command = full_cmd_original
                 entries.append(entry)
         
         return entries
@@ -163,10 +217,8 @@ class HistoryParser:
         """
         解析Zsh历史记录格式（扩展格式）
         格式: : 时间戳:持续时间;命令
-        正确处理跨行命令（命令中可能包含\n）
+        按时间戳值排序
         """
-        entries = []
-        
         zsh_pattern = re.compile(
             r': (\d+):(\d+);',
             re.MULTILINE
@@ -177,8 +229,9 @@ class HistoryParser:
         if not matches:
             return self._parse_bash(content)
         
+        raw_commands = []
         for i, match in enumerate(matches):
-            timestamp = datetime.fromtimestamp(int(match.group(1)))
+            timestamp = int(match.group(1))
             cmd_start = match.end()
             
             if i < len(matches) - 1:
@@ -186,24 +239,16 @@ class HistoryParser:
             else:
                 cmd_end = len(content)
             
-            cmd_content = content[cmd_start:cmd_end].strip()
-            
-            if cmd_content:
-                lines = cmd_content.split('\n')
-                cmd_lines = []
-                for line in lines:
-                    stripped = line.rstrip('\\')
-                    if stripped:
-                        cmd_lines.append(stripped)
-                
-                full_cmd = ' '.join(cmd_lines).strip()
-                
-                if full_cmd:
-                    entry = self._parse_command_line(full_cmd)
-                    entry.timestamp = timestamp
-                    entries.append(entry)
+            raw_content = content[cmd_start:cmd_end]
+            raw_commands.append(RawCommand(
+                timestamp=timestamp,
+                raw_content=raw_content,
+                start_pos=cmd_start,
+                end_pos=cmd_end
+            ))
         
-        return entries
+        raw_commands.sort(key=lambda x: x.timestamp)
+        return self._commands_from_raw(raw_commands)
     
     def _parse_fish(self, content: str) -> List[CommandEntry]:
         """
@@ -213,24 +258,36 @@ class HistoryParser:
           when: 时间戳
           paths: ...
         """
-        entries = []
-        
         fish_pattern = re.compile(
-            r'- cmd: (.*?)\s*when: (\d+)\s*(?:paths:.*?)?(?=$|- cmd:)',
+            r'- cmd:\s*(.*?)\s*when:\s*(\d+)\s*(?:paths:.*?)?(?=$|- cmd:)',
             re.MULTILINE | re.DOTALL
         )
         
+        raw_commands = []
         for match in fish_pattern.finditer(content):
             command = match.group(1).strip()
-            timestamp = datetime.fromtimestamp(int(match.group(2)))
+            timestamp = int(match.group(2))
             
             if command:
-                entry = self._parse_command_line(command)
-                entry.timestamp = timestamp
-                entries.append(entry)
+                raw_commands.append(RawCommand(
+                    timestamp=timestamp,
+                    raw_content=command,
+                    start_pos=match.start(),
+                    end_pos=match.end()
+                ))
         
-        if not entries:
+        if not raw_commands:
             return self._parse_bash(content)
+        
+        raw_commands.sort(key=lambda x: x.timestamp)
+        
+        entries = []
+        for raw in raw_commands:
+            full_cmd = raw.raw_content.strip()
+            if full_cmd:
+                entry = self._parse_command_line(full_cmd)
+                entry.timestamp = datetime.fromtimestamp(raw.timestamp)
+                entries.append(entry)
         
         return entries
     
@@ -293,7 +350,7 @@ class HistoryParser:
 class DirectoryTracker:
     """
     目录上下文追踪器
-    简化版本：只支持cd命令（更可靠）
+    只支持cd命令（更可靠）
     支持directory_mappings路径别名映射
     """
     
@@ -360,6 +417,8 @@ class DirectoryTracker:
                 temp = self.current_directory
                 self.current_directory = self.previous_directory
                 self.previous_directory = temp
+            else:
+                warnings.warn("cd -: 没有上一个目录记录", UserWarning)
         else:
             if target.startswith('~'):
                 target = os.path.expanduser(target)
@@ -373,10 +432,15 @@ class DirectoryTracker:
 class CommandAnalyzer:
     """命令分析器，统计频率和模式"""
     
-    def __init__(self, preserve_arg_values: bool = False):
+    def __init__(
+        self, 
+        preserve_arg_values: bool = False,
+        path_replace_level: PathReplaceLevel = PathReplaceLevel.FULL
+    ):
         self.command_stats: Dict[str, CommandStats] = {}
         self.directory_stats: Dict[str, DirectoryStats] = {}
         self.preserve_arg_values = preserve_arg_values
+        self.path_replace_level = path_replace_level
     
     def analyze(self, entries: List[CommandEntry]) -> Tuple[Dict[str, CommandStats], Dict[str, DirectoryStats]]:
         """分析命令记录"""
@@ -435,13 +499,31 @@ class CommandAnalyzer:
             elif re.match(r'^https?://', arg):
                 processed_args.append('<url>')
             elif '/' in arg or '\\' in arg:
-                processed_args.append('<path>')
+                processed_args.append(self._process_path_arg(arg))
             elif re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', arg):
                 processed_args.append(arg)
             else:
                 processed_args.append('<value>')
         
         return ' '.join(processed_args)
+    
+    def _process_path_arg(self, arg: str) -> str:
+        """根据替换级别处理路径参数"""
+        if self.path_replace_level == PathReplaceLevel.NONE:
+            return arg
+        elif self.path_replace_level == PathReplaceLevel.KEEP_BASENAME:
+            basename = os.path.basename(arg.rstrip('/\\'))
+            return f'<path>/{basename}' if basename else '<path>'
+        elif self.path_replace_level == PathReplaceLevel.KEEP_LAST_TWO:
+            parts = [p for p in re.split(r'[\\/]+', arg.rstrip('/\\')) if p]
+            if len(parts) >= 2:
+                return f'<path>/{parts[-2]}/{parts[-1]}'
+            elif len(parts) == 1:
+                return f'<path>/{parts[0]}'
+            else:
+                return '<path>'
+        else:
+            return '<path>'
     
     def get_sorted_commands(self, limit: int = None) -> List[Tuple[str, CommandStats]]:
         """获取按频率排序的命令列表"""
@@ -737,10 +819,10 @@ def detect_shell_type_by_filename(file_path: str) -> Optional[str]:
     return None
 
 
-def detect_output_format(output_path: str, default: str = 'markdown') -> str:
-    """根据文件后缀检测输出格式"""
+def detect_output_format(output_path: str) -> Optional[str]:
+    """根据文件后缀检测输出格式，不认识返回None"""
     if not output_path:
-        return default
+        return None
     
     ext = os.path.splitext(output_path)[1].lower()
     
@@ -749,27 +831,42 @@ def detect_output_format(output_path: str, default: str = 'markdown') -> str:
     elif ext in ['.html', '.htm']:
         return 'html'
     
-    return default
+    return None
 
 
 def filter_entries(
     entries: List[CommandEntry], 
     ignore_patterns: List[str]
 ) -> List[CommandEntry]:
-    """过滤掉应该忽略的命令"""
+    """过滤掉应该忽略的命令（支持正则表达式）"""
     if not ignore_patterns:
         return entries
     
-    compiled_patterns = [re.compile(pattern) for pattern in ignore_patterns]
+    compiled_patterns = []
+    for pattern in ignore_patterns:
+        try:
+            compiled_patterns.append(re.compile(pattern))
+        except re.error as e:
+            print(f"警告: 忽略模式 '{pattern}' 不是有效的正则表达式: {e}", file=sys.stderr)
     
     def should_ignore(entry: CommandEntry) -> bool:
         cmd_base = entry.command
         for pattern in compiled_patterns:
-            if pattern.match(cmd_base) or pattern.match(entry.full_command):
+            if pattern.search(cmd_base) or pattern.search(entry.full_command):
                 return True
         return False
     
     return [entry for entry in entries if not should_ignore(entry)]
+
+
+def parse_path_replace_level(value: str) -> PathReplaceLevel:
+    """解析路径替换级别参数"""
+    try:
+        return PathReplaceLevel(value.lower())
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"无效的路径替换级别: {value}。可选值: {', '.join([l.value for l in PathReplaceLevel])}"
+        )
 
 
 def main():
@@ -781,17 +878,26 @@ def main():
 示例用法:
   python cmd_cheat_sheet.py ~/.bash_history -o cheat_sheet.md
   python cmd_cheat_sheet.py ~/.zsh_history -o cheat_sheet.html --shell zsh
-  python cmd_cheat_sheet.py history.txt --ignore cd ls pwd --top 30
-  python cmd_cheat_sheet.py history.txt --preserve-args --config my_config.json
+  python cmd_cheat_sheet.py history.txt --ignore-add cat man --top 30
+  python cmd_cheat_sheet.py history.txt --preserve-args --path-replace basename
+
+忽略命令说明:
+  --ignore 参数指定的命令会完全覆盖默认值和配置文件
+  --ignore-add 参数会追加到当前忽略列表
+  忽略模式支持正则表达式，如:
+    --ignore '^git.*'  忽略所有git命令
+    --ignore 'cd|ls|pwd'  忽略cd、ls、pwd
         '''
     )
     
     parser.add_argument('history_file', help='Shell历史记录文件路径')
     parser.add_argument('-o', '--output', help='输出文件路径 (默认: 标准输出)')
     parser.add_argument('--format', choices=['markdown', 'html', 'md', 'htm'], 
-                        help='输出格式 (默认: 根据文件后缀自动检测，否则为markdown)')
+                        help='输出格式 (默认: 根据文件后缀自动检测)')
     parser.add_argument('--ignore', nargs='+', default=[],
-                        help='忽略的命令列表 (完全覆盖配置文件和默认值)')
+                        help='忽略的命令列表 (支持正则，完全覆盖默认值)')
+    parser.add_argument('--ignore-add', nargs='+', default=[],
+                        help='追加忽略的命令 (支持正则，追加到当前列表)')
     parser.add_argument('--no-default-ignore', action='store_true',
                         help='不使用默认的忽略列表')
     parser.add_argument('--top', type=int, default=20,
@@ -807,6 +913,9 @@ def main():
     parser.add_argument('--config', help='配置文件路径')
     parser.add_argument('--preserve-args', action='store_true',
                         help='保留参数具体值 (不替换为<url>, <path>等占位符)')
+    parser.add_argument('--path-replace', type=parse_path_replace_level, 
+                        default=PathReplaceLevel.FULL,
+                        help='路径替换级别: full(全替换), basename(保留文件名), last_two(保留最后两级), none(不替换)')
     
     args = parser.parse_args()
     
@@ -814,12 +923,14 @@ def main():
     if args.config:
         config = Config.from_file(args.config)
     
+    ignore_commands = []
+    if not args.no_default_ignore:
+        ignore_commands.extend(config.ignore_commands)
+    
     if args.ignore:
         ignore_commands = args.ignore
-    elif args.no_default_ignore:
-        ignore_commands = []
-    else:
-        ignore_commands = config.ignore_commands
+    elif args.ignore_add:
+        ignore_commands.extend(args.ignore_add)
     
     shell_type = args.shell
     if not shell_type:
@@ -850,13 +961,22 @@ def main():
     
     entries = filter_entries(entries, ignore_commands)
     
-    analyzer = CommandAnalyzer(preserve_arg_values=args.preserve_args)
+    analyzer = CommandAnalyzer(
+        preserve_arg_values=args.preserve_args,
+        path_replace_level=args.path_replace
+    )
     command_stats, directory_stats = analyzer.analyze(entries)
     
     if args.format:
         output_format = args.format.lower()
     else:
-        output_format = detect_output_format(args.output, 'markdown')
+        output_format = detect_output_format(args.output)
+        
+        if output_format is None and args.output:
+            print(f"错误: 无法识别输出文件格式，请使用 --format 参数指定 (markdown/html)", file=sys.stderr)
+            return 1
+        elif output_format is None:
+            output_format = 'markdown'
     
     output_gen = OutputGenerator(command_limit=args.top, arg_limit=args.args_top)
     
