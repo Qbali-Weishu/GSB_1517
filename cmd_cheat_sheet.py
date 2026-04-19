@@ -429,6 +429,9 @@ class DirectoryTracker:
             self.previous_directory = old_directory
 
 
+COMPLEX_COMMANDS = {'for', 'if', 'while', 'case', 'select', 'until', 'function', '{', '['}
+
+
 class CommandAnalyzer:
     """命令分析器，统计频率和模式"""
     
@@ -462,9 +465,12 @@ class CommandAnalyzer:
         stats = self.command_stats[cmd]
         stats.count += 1
         
-        arg_key = self._get_arg_key(entry.args)
-        if arg_key:
-            stats.arg_combos[arg_key] += 1
+        if cmd in COMPLEX_COMMANDS:
+            stats.arg_combos['<complex command>'] += 1
+        else:
+            arg_key = self._get_arg_key(entry.args)
+            if arg_key:
+                stats.arg_combos[arg_key] += 1
         
         if entry.directory:
             stats.directories[entry.directory] += 1
@@ -838,7 +844,7 @@ def filter_entries(
     entries: List[CommandEntry], 
     ignore_patterns: List[str]
 ) -> List[CommandEntry]:
-    """过滤掉应该忽略的命令（支持正则表达式）"""
+    """过滤掉应该忽略的命令（支持正则表达式，使用match从头匹配）"""
     if not ignore_patterns:
         return entries
     
@@ -852,7 +858,7 @@ def filter_entries(
     def should_ignore(entry: CommandEntry) -> bool:
         cmd_base = entry.command
         for pattern in compiled_patterns:
-            if pattern.search(cmd_base) or pattern.search(entry.full_command):
+            if pattern.match(cmd_base) or pattern.match(entry.full_command):
                 return True
         return False
     
@@ -884,9 +890,11 @@ def main():
 忽略命令说明:
   --ignore 参数指定的命令会完全覆盖默认值和配置文件
   --ignore-add 参数会追加到当前忽略列表
-  忽略模式支持正则表达式，如:
-    --ignore '^git.*'  忽略所有git命令
+  忽略模式支持正则表达式（使用match从头匹配），如:
+    --ignore 'git'  忽略git命令
+    --ignore 'git.*'  忽略git及其子命令
     --ignore 'cd|ls|pwd'  忽略cd、ls、pwd
+    --ignore '^git$'  精确匹配git命令
         '''
     )
     
@@ -929,6 +937,8 @@ def main():
     
     if args.ignore:
         ignore_commands = args.ignore
+        if args.ignore_add:
+            print("警告: --ignore 和 --ignore-add 同时使用，--ignore-add 被忽略", file=sys.stderr)
     elif args.ignore_add:
         ignore_commands.extend(args.ignore_add)
     

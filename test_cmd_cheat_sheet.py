@@ -157,7 +157,7 @@ git status
         self.assertEqual(filtered[1].command, 'git')
 
     def test_ignore_patterns_with_regex(self):
-        """测试忽略模式支持正则表达式"""
+        """测试忽略模式支持正则表达式（使用match从头匹配）"""
         content = """git status
 git commit -m test
 git push
@@ -167,12 +167,42 @@ docker run
         entries = self.parser.parse(content, 'bash')
         self.assertEqual(len(entries), 5)
         
-        ignore_patterns = ['^git.*']
+        ignore_patterns = ['git']
         filtered = filter_entries(entries, ignore_patterns)
         
         self.assertEqual(len(filtered), 2)
         self.assertEqual(filtered[0].command, 'npm')
         self.assertEqual(filtered[1].command, 'docker')
+
+    def test_ignore_patterns_match_not_search(self):
+        """测试正则使用match而非search（从头匹配）"""
+        content = """git status
+mygittool something
+git push
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 3)
+        
+        ignore_patterns = ['git']
+        filtered = filter_entries(entries, ignore_patterns)
+        
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0].command, 'mygittool')
+
+    def test_ignore_patterns_regex_with_dot_star(self):
+        """测试正则表达式使用.*匹配子命令"""
+        content = """git status
+git commit -m test
+npm install
+"""
+        entries = self.parser.parse(content, 'bash')
+        self.assertEqual(len(entries), 3)
+        
+        ignore_patterns = ['git.*']
+        filtered = filter_entries(entries, ignore_patterns)
+        
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0].command, 'npm')
 
     def test_invalid_shell_type(self):
         """测试无效的Shell类型"""
@@ -350,6 +380,26 @@ class TestCommandAnalyzer(unittest.TestCase):
         self.assertEqual(directory_stats['/home/user/project-web'].commands['npm'], 2)
         self.assertEqual(directory_stats['/home/user/project-web'].commands['git'], 1)
         self.assertEqual(directory_stats['/home/user/project-api'].commands['python'], 2)
+
+    def test_complex_commands_marked(self):
+        """测试复合命令（for、if、while等）标记为<complex command>"""
+        entries = [
+            self.create_entry('for', ['i', 'in', '1', '2', '3']),
+            self.create_entry('if', ['[', '-f', 'file.txt', ']']),
+            self.create_entry('while', ['true']),
+            self.create_entry('case', ['$var', 'in']),
+        ]
+
+        command_stats, _ = self.analyzer.analyze(entries)
+
+        self.assertEqual(command_stats['for'].count, 1)
+        self.assertIn('<complex command>', command_stats['for'].arg_combos)
+        self.assertEqual(command_stats['if'].count, 1)
+        self.assertIn('<complex command>', command_stats['if'].arg_combos)
+        self.assertEqual(command_stats['while'].count, 1)
+        self.assertIn('<complex command>', command_stats['while'].arg_combos)
+        self.assertEqual(command_stats['case'].count, 1)
+        self.assertIn('<complex command>', command_stats['case'].arg_combos)
 
 
 class TestDirectoryTracker(unittest.TestCase):
